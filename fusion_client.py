@@ -134,6 +134,10 @@ class FusionClient:
             }
         return latest
 
+    def get_layout(self) -> dict:
+        """Get the Fusion (cloud) dashboard layout (tile sections)."""
+        return self._get("/layout")
+
     def get_alarm_log(self, date: str, page: int = 1, per_page: int = 50) -> dict:
         """Get alarm log entries for a specific date.
 

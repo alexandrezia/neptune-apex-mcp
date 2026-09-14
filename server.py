@@ -271,6 +271,97 @@ def set_outlet_program(name: str, program: str) -> str:
 
 
 @mcp.tool()
+def rename_output(name: str, new_name: str) -> str:
+    """Rename an existing output (outlet or virtual output).
+
+    Changes only the name label; the output's device id (did) and program are kept.
+
+    IMPORTANT: this does NOT update references to the old name inside OTHER outlets'
+    programs. Any program containing "Output <old_name>" will point at a name that
+    no longer exists until you fix it with set_outlet_program. Before renaming,
+    check every outlet's program for the old name and plan the reference updates.
+
+    Apex output names appear limited to ~12 characters.
+
+    Args:
+        name: Current output name
+        new_name: New name for the output
+    """
+    try:
+        result = client.rename_output(name, new_name)
+        return json.dumps({
+            "success": True,
+            "renamed_from": name,
+            "renamed_to": new_name,
+            "response": result,
+        })
+    except ValueError as e:
+        return json.dumps({"error": str(e)})
+    except Exception as e:
+        return json.dumps({"error": f"Failed to rename output: {e}"})
+
+
+@mcp.tool()
+def delete_output(name: str, confirm: str) -> str:
+    """Delete an output config from the Apex. DESTRUCTIVE and IRREVERSIBLE.
+
+    Safety guard: `confirm` MUST exactly equal `name`, otherwise the call is
+    refused without contacting the device.
+
+    Deleting an output that other programs still reference will break those
+    references. ALWAYS audit references first (get_outlet_program on every outlet,
+    do NOT rely on grep over get_full_config) and confirm nothing depends on it.
+
+    Args:
+        name: Output name to delete
+        confirm: Must exactly equal `name` to proceed (safety confirmation)
+    """
+    if confirm != name:
+        return json.dumps({
+            "error": "Refused: `confirm` must exactly equal `name` to delete this output."
+        })
+    try:
+        result = client.delete_output(name)
+        return json.dumps({"success": True, "deleted": name, "response": result})
+    except ValueError as e:
+        return json.dumps({"error": str(e)})
+    except Exception as e:
+        return json.dumps({"error": f"Failed to delete output: {e}"})
+
+
+@mcp.tool()
+def get_layout() -> str:
+    """Get the local Apex dashboard layout (the tile sections shown in the UI).
+
+    Returns {"sections": [...]} where each section is a comma-separated list of
+    tile ids: output/input dids (e.g. "4_1"), control ids (e.g. "Cntl_A8"), and
+    widget tokens (e.g. "clock", "feed", "mlog", "video").
+    """
+    try:
+        return json.dumps(client.get_layout(), indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to get layout: {e}"})
+
+
+@mcp.tool()
+def set_layout(sections: list[str]) -> str:
+    """Overwrite the local Apex dashboard layout. Changes what the UI displays.
+
+    ALWAYS call get_layout first and keep the result as a backup so you can
+    restore it. Tile ids that don't exist on this device may be ignored or fail.
+
+    Args:
+        sections: list of section strings; each is a comma-separated list of tile
+            ids (output/input dids, control ids, and widget tokens).
+    """
+    try:
+        result = client.set_layout(sections)
+        return json.dumps({"success": True, "response": result})
+    except Exception as e:
+        return json.dumps({"error": f"Failed to set layout: {e}"})
+
+
+@mcp.tool()
 def get_feed_status() -> str:
     """Get the current feed cycle status (which feed cycle is active, if any)."""
     return json.dumps(client.get_feed_status(), indent=2)
@@ -406,6 +497,19 @@ def get_latest_manual_measurements() -> str:
         return json.dumps(latest, indent=2)
     except Exception as e:
         return json.dumps({"error": f"Failed to fetch latest measurements: {e}"})
+
+
+@mcp.tool()
+def get_fusion_layout() -> str:
+    """Get the Neptune Fusion (cloud) dashboard layout (tile sections).
+
+    Same {"sections": [...]} shape as the local get_layout. Use this to read the
+    Fusion dashboard and replicate it onto the local Apex with set_layout.
+    """
+    try:
+        return json.dumps(_get_fusion().get_layout(), indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to fetch Fusion layout: {e}"})
 
 
 @mcp.tool()

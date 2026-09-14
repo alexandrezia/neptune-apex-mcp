@@ -83,6 +83,20 @@ class ApexClient:
         r.raise_for_status()
         return r.json()
 
+    def _delete(self, path: str) -> dict:
+        """Authenticated DELETE request with auto-retry on 401."""
+        self._ensure_auth()
+        r = self.session.delete(f"{self.base_url}{path}", timeout=self.timeout)
+        if r.status_code == 401:
+            self._login()
+            r = self.session.delete(f"{self.base_url}{path}", timeout=self.timeout)
+        r.raise_for_status()
+        try:
+            return r.json()
+        except ValueError:
+            # DELETE may return an empty body on success
+            return {"status_code": r.status_code}
+
     # ── Read endpoints ─────────────────────────────────────────────
 
     def get_status(self) -> dict:
@@ -205,6 +219,60 @@ class ApexClient:
 
         oc["prog"] = program
         return self._put(f"/rest/config/oconf/{oc['did']}", oc)
+
+    def rename_output(self, name: str, new_name: str) -> dict:
+        """Rename an existing output by re-PUTting its config with a new name.
+
+        Preserves the output's did and program. Does NOT rewrite references to the
+        old name inside other outlets' programs.
+
+        Args:
+            name: Current output name
+            new_name: New output name
+        """
+        oc = self.get_output_config(name)
+        if oc is None:
+            raise ValueError(f"Output config for '{name}' not found.")
+
+        # Refuse if the new name already belongs to a *different* output.
+        existing = self.get_output_config(new_name)
+        if existing is not None and existing["did"] != oc["did"]:
+            raise ValueError(
+                f"An output named '{new_name}' already exists (did={existing['did']})."
+            )
+
+        oc["name"] = new_name
+        return self._put(f"/rest/config/oconf/{oc['did']}", oc)
+
+    def delete_output(self, name: str) -> dict:
+        """Delete an output config from the Apex. DESTRUCTIVE and IRREVERSIBLE.
+
+        Does not check whether other programs still reference the output — the
+        caller must verify that before deleting.
+
+        Args:
+            name: Output name to delete
+        """
+        oc = self.get_output_config(name)
+        if oc is None:
+            raise ValueError(f"Output config for '{name}' not found.")
+        return self._delete(f"/rest/config/oconf/{oc['did']}")
+
+    def get_layout(self) -> dict:
+        """Get the dashboard layout (tile sections) from the local Apex."""
+        return self._get("/rest/layout")
+
+    def set_layout(self, sections: list[str]) -> dict:
+        """Overwrite the local Apex dashboard layout.
+
+        The layout resource only accepts POST (PUT/PATCH return 501 Not
+        Implemented on this firmware).
+
+        Args:
+            sections: list of section strings, each a comma-separated list of tile
+                ids (output/input dids, control ids, and widget tokens).
+        """
+        return self._post("/rest/layout", {"sections": sections})
 
     def trigger_feed(self, cycle: str = "A") -> dict:
         """Trigger a feed cycle (A, B, C, or D)."""
