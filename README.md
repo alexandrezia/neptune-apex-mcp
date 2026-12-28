@@ -116,6 +116,13 @@ cp .env.example .env
 | `set_outlet_state` | Set outlet to ON, OFF, or AUTO |
 | `set_outlet_program` | Write a new Apex program to an outlet |
 
+### Profiles
+| Tool | Description |
+|------|-------------|
+| `list_profiles` | All profiles (ID, name, type, data) |
+| `get_profile` | Single profile by ID, with the program lines that reference it |
+| `set_profile` | Change a profile's name, type or data, then verify the result |
+
 ### Feed & System
 | Tool | Description |
 |------|-------------|

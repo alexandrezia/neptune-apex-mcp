@@ -1,7 +1,56 @@
 """Neptune Apex REST API client."""
 
+import re
 import time
 import requests
+
+# Profile rules, as enforced by the Apex web UI (main.js).
+PROFILE_TYPES = ("dose", "pump", "radion", "ramp", "sky", "vega", "vortech", "wav", "weather")
+PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,11}")
+
+# Dose profile "mode": pump rate code, plus DOSE_FORWARD when running forward.
+DOSE_RATES_ML_MIN = {0: 250, 1: 125, 2: 60, 3: 25, 4: 12, 5: 7}
+DOSE_FORWARD = 16
+
+
+def validate_dose_data(data: dict) -> None:
+    """Validate the data of a "dose" profile. Raises ValueError if invalid."""
+    expected = {"mode", "count", "time", "amount"}
+    if set(data) != expected:
+        raise ValueError(
+            f"Dose data must have exactly the keys {sorted(expected)}, got {sorted(data)}."
+        )
+
+    for key in ("mode", "count", "time"):
+        if type(data[key]) is not int:
+            raise ValueError(f"Dose '{key}' must be an integer, got {data[key]!r}.")
+    if type(data["amount"]) not in (int, float):
+        raise ValueError(f"Dose 'amount' must be a number, got {data['amount']!r}.")
+
+    mode, count, seconds, amount = (data[k] for k in ("mode", "count", "time", "amount"))
+    rate = DOSE_RATES_ML_MIN.get(mode & ~DOSE_FORWARD)
+    if rate is None:
+        raise ValueError(
+            f"Invalid dose mode {mode}. Must be 0-5 (reverse) or 16-21 (forward)."
+        )
+    if not 1 <= count <= 255:
+        raise ValueError(f"Dose count must be 1-255, got {count}.")
+    if not 1 <= seconds <= 65535:
+        raise ValueError(f"Dose time must be 1-65535 seconds, got {seconds}.")
+    if not 0.1 <= amount <= 1000:
+        raise ValueError(f"Dose amount must be 0.1-1000 mL, got {amount}.")
+    if round(amount, 1) != amount:
+        raise ValueError(f"Dose amount has a 0.1 mL resolution, got {amount}.")
+    if seconds * rate * 0.33 / 60 < amount:
+        raise ValueError(
+            f"Too much dosing in too short of a period: {amount} mL in {seconds} s at "
+            f"{rate} mL/min. Increase the dosing rate or the time."
+        )
+    if amount / rate > 8:
+        raise ValueError(
+            f"Single dose amount too large: {amount} mL at {rate} mL/min. "
+            "Increase the dosing rate or decrease the amount."
+        )
 
 
 class ApexClient:
@@ -139,6 +188,30 @@ class ApexClient:
                 return oc
         return None
 
+    def get_profiles(self) -> list[dict]:
+        """Get all profiles (ID, name, type, data)."""
+        return self._get("/rest/config/pconf")["pconf"]
+
+    def get_profile(self, profile_id: int) -> dict | None:
+        """Get a single profile by ID.
+
+        Filters client-side: /rest/config/pconf/{ID} returns the whole list.
+        """
+        for profile in self.get_profiles():
+            if str(profile["ID"]) == str(profile_id):
+                return profile
+        return None
+
+    def get_profile_references(self, name: str) -> list[dict]:
+        """Find program lines that mention a profile name (case-insensitive, whole word)."""
+        pattern = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])", re.IGNORECASE)
+        return [
+            {"output": oc["name"], "line": line.strip()}
+            for oc in self.get_config()["oconf"]
+            for line in (oc.get("prog") or "").splitlines()
+            if pattern.search(line)
+        ]
+
     def get_system_info(self) -> dict:
         """Get system info (hostname, serial, firmware, etc)."""
         status = self.get_status()
@@ -257,6 +330,119 @@ class ApexClient:
         if oc is None:
             raise ValueError(f"Output config for '{name}' not found.")
         return self._delete(f"/rest/config/oconf/{oc['did']}")
+
+    def set_profile(
+        self,
+        profile_id: int,
+        name: str | None = None,
+        profile_type: str | None = None,
+        data: dict | None = None,
+        confirm: str = "",
+    ) -> dict:
+        """Update a profile, then re-read all profiles to verify the result.
+
+        Raises ValueError if the change is refused; nothing is written then.
+        Once the PUT is sent, the outcome is always reported in the returned dict.
+
+        Args:
+            profile_id: ID of the profile to change
+            name: New name (default: keep)
+            profile_type: New type (default: keep). Changing it requires `data`.
+            data: Complete new data object (default: keep). Not merged.
+            confirm: Must equal the current name if any program references it
+        """
+        if name is None and profile_type is None and data is None:
+            raise ValueError("Nothing to change: provide name, type or data.")
+
+        before = {str(p["ID"]): p for p in self.get_profiles()}
+        key = str(profile_id)
+        current = before.get(key)
+        if current is None:
+            raise ValueError(f"Profile ID {profile_id} not found.")
+
+        target = dict(current)
+        if name is not None:
+            target["name"] = name
+        if profile_type is not None:
+            target["type"] = profile_type
+        if data is not None:
+            target["data"] = data
+
+        if not PROFILE_NAME_RE.fullmatch(target["name"]):
+            raise ValueError(
+                f"Invalid profile name '{target['name']}'. Must be 1-11 characters: "
+                "letters, digits, '_' or '-'."
+            )
+        if target["type"] not in PROFILE_TYPES:
+            raise ValueError(
+                f"Invalid profile type '{target['type']}'. "
+                f"Must be one of: {', '.join(PROFILE_TYPES)}."
+            )
+        if target["type"] != current["type"] and data is None:
+            raise ValueError("Changing the profile type requires the new type's data.")
+        if target["type"] == "dose":
+            validate_dose_data(target["data"])
+
+        for other_key, other in before.items():
+            if other_key != key and other["name"].lower() == target["name"].lower():
+                raise ValueError(
+                    f"A profile named '{other['name']}' already exists (ID={other['ID']})."
+                )
+
+        references = self.get_profile_references(current["name"])
+        if references and confirm != current["name"]:
+            used = "; ".join(f"{r['output']}: {r['line']}" for r in references)
+            raise ValueError(
+                f"Profile '{current['name']}' is referenced by output programs ({used}). "
+                f"To change it anyway, pass confirm='{current['name']}'."
+            )
+
+        result = {"previous": current, "references": references}
+        try:
+            result["response"] = self._put(f"/rest/config/pconf/{current['ID']}", target)
+        except requests.exceptions.JSONDecodeError:
+            # Accepted, but the body is not JSON. The re-read below decides.
+            result["response"] = None
+        except requests.RequestException as e:
+            # The Apex may still have applied it (e.g. on timeout), so verify anyway.
+            result["write_error"] = str(e)
+
+        return result | self._verify_profile_write(key, target, before)
+
+    def _verify_profile_write(self, key: str, target: dict, before: dict[str, dict]) -> dict:
+        """Re-read the profiles and check that only the target changed, as requested."""
+        after = {}
+        read_error = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1)
+            try:
+                after = {str(p["ID"]): p for p in self.get_profiles()}
+                read_error = None
+            except (requests.RequestException, KeyError) as e:
+                read_error = str(e)
+                continue
+            if after.get(key) == target:
+                break
+
+        if read_error is not None:
+            return {"verified": False, "problem": f"Could not re-read profiles: {read_error}"}
+
+        side_effects = [
+            {"ID": k, "before": before.get(k), "after": after.get(k)}
+            for k in sorted(before.keys() | after.keys(), key=int)
+            if k != key and before.get(k) != after.get(k)
+        ]
+        result = {"profile": after.get(key)}
+        problems = []
+        if after.get(key) != target:
+            problems.append("the target profile does not match what was requested")
+        if side_effects:
+            problems.append("other profiles changed")
+            result["side_effects"] = side_effects
+        if problems:
+            result["problem"] = "After writing, " + " and ".join(problems) + "."
+        return {"verified": not problems, **result}
 
     def get_layout(self) -> dict:
         """Get the dashboard layout (tile sections) from the local Apex."""

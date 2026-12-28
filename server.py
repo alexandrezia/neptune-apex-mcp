@@ -330,6 +330,83 @@ def delete_output(name: str, confirm: str) -> str:
 
 
 @mcp.tool()
+def list_profiles() -> str:
+    """List all Apex profiles (ID, name, type, data).
+
+    Profiles are named presets (dosing, pump, light, ramp...) that outlet programs
+    activate by name, e.g. "If Output X = ON Then <profile>".
+    """
+    try:
+        return json.dumps(client.get_profiles(), indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to list profiles: {e}"})
+
+
+@mcp.tool()
+def get_profile(profile_id: int) -> str:
+    """Get one Apex profile by ID, plus the outlet program lines that reference it.
+
+    Args:
+        profile_id: Profile ID (see list_profiles)
+    """
+    try:
+        profile = client.get_profile(profile_id)
+        if profile is None:
+            return json.dumps({"error": f"Profile ID {profile_id} not found"})
+        references = client.get_profile_references(profile["name"])
+        return json.dumps({**profile, "references": references}, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to get profile: {e}"})
+
+
+@mcp.tool()
+def set_profile(
+    profile_id: int,
+    name: str | None = None,
+    type: str | None = None,
+    data: dict | None = None,
+    confirm: str = "",
+) -> str:
+    """Change an existing Apex profile. Omitted fields keep their current value.
+
+    ALWAYS call get_profile first. The write is refused if another profile already
+    uses the name, or if any outlet program references the profile's current name
+    and `confirm` does not match it. Ask the user before confirming: the change
+    affects running equipment, and renaming does NOT update those programs.
+
+    After writing, all profiles are re-read to check that only this one changed.
+    On failure the result has "error", with the old profile in "previous".
+
+    Data for type "dose" is {"mode", "count", "time", "amount"}:
+        mode: rate code (0=250, 1=125, 2=60, 3=25, 4=12, 5=7 mL/min), plus 16 to
+            run forward (without it the pump runs in REVERSE). E.g. 21 = 7 mL/min
+            forward.
+        count: 1-255
+        time: 1-65535 seconds
+        amount: 0.1-1000 mL, in 0.1 steps
+    Data for the other types is NOT validated: copy the keys of an existing profile
+    of the same type.
+
+    Args:
+        profile_id: ID of the profile to change (see list_profiles)
+        name: New name: 1-11 characters, letters, digits, "_" or "-"
+        type: dose, pump, radion, ramp, sky, vega, vortech, wav or weather.
+            Changing the type requires `data`.
+        data: COMPLETE data object for the type; it replaces the old one, not merged
+        confirm: The profile's current name, to allow changing a referenced profile
+    """
+    try:
+        result = client.set_profile(profile_id, name, type, data, confirm)
+    except ValueError as e:
+        return json.dumps({"error": str(e)})
+    except Exception as e:
+        return json.dumps({"error": f"Failed to set profile: {e}"})
+    if not result["verified"]:
+        return json.dumps({"error": result.pop("problem"), **result}, indent=2)
+    return json.dumps({"success": True, **result}, indent=2)
+
+
+@mcp.tool()
 def get_layout() -> str:
     """Get the local Apex dashboard layout (the tile sections shown in the UI).
 
